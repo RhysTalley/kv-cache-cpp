@@ -35,7 +35,7 @@ constexpr const char* kUsage = R"(usage: kvbench [options]
 Cache:
   --cache NAME            contiguous (paged: not yet implemented)        [contiguous]
   --budget-mib N          K/V memory budget in MiB                        [256]
-  --max-seq-len N         contiguous slot size, in tokens                 [512]
+  --max-seq-len N         contiguous block size, in tokens                 [512]
   --block-size N          paged block size, in tokens (paged only)        [16]
 
 Model shape (defaults match stories15M):
@@ -184,12 +184,12 @@ int main(int argc, char** argv) try {
     std::size_t reported_block_size = 0;
     if (cache_name == "contiguous") {
         const auto cfg = shape.cache_shape(0);
-        const std::size_t slots =
-            kvcache::contiguous_kv_cache<float>::slots_for_budget(cfg, max_seq_len, budget_bytes);
-        if (slots == 0) {
-            throw std::invalid_argument("budget too small for a single slot of --max-seq-len");
+        const std::size_t blocks =
+            kvcache::contiguous_kv_cache<float>::blocks_for_budget(cfg, max_seq_len, budget_bytes);
+        if (blocks == 0) {
+            throw std::invalid_argument("budget too small for a single block of --max-seq-len");
         }
-        kvcache::contiguous_kv_cache<float> cache(shape.cache_shape(slots), max_seq_len);
+        kvcache::contiguous_kv_cache<float> cache(shape.cache_shape(blocks), max_seq_len);
         total_blocks = cache.total_blocks();
         reported_block_size = max_seq_len;
         res = run_workload(cache, model, workload, dc);

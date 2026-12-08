@@ -16,7 +16,7 @@
 
 using namespace kvbench;
 
-TEST_CASE("workload: generation is deterministic and respects distributions", "[bench]") {
+TEST_CASE("workload: incarnation is deterministic and respects distributions", "[bench]") {
     workload_config wc;
     wc.num_requests = 500;
     wc.prompt = length_dist::parse("uniform:4:9");
@@ -108,5 +108,5 @@ TEST_CASE("driver: requests longer than the cache allows are rejected, not crash
     REQUIRE(res.rejected == 1);
     REQUIRE(res.requests[1].rejected);
     REQUIRE_FALSE(res.requests[0].rejected);
-    REQUIRE(cache.free_blocks() == cache.total_blocks());
+    REQUIRE(cache.available_blocks() == cache.total_blocks());
 }

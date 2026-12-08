@@ -40,7 +40,7 @@ void append_token(Cache& c, seq_id s, std::size_t tag, std::size_t t) {
 
 template <class Cache>
 void check_contents(const Cache& c, seq_id s, std::size_t tag, std::size_t n) {
-    REQUIRE(c.size(s) == n);
+    REQUIRE(c.num_tokens(s) == n);
     for (std::size_t l = 0; l < kShape.num_layers; ++l) {
         auto ks = c.keys(s, l);
         auto vs = c.values(s, l);
@@ -92,7 +92,7 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: layer-by-layer prefill and the layer-order in
     for (int t = 0; t < 10; ++t) {
         REQUIRE(cache.append(s, 0, ks, ks).has_value());
     }
-    REQUIRE(cache.size(s) == 0);  // last layer has nothing yet
+    REQUIRE(cache.num_tokens(s) == 0);  // last layer has nothing yet
     REQUIRE(std::ranges::size(cache.keys(s, 0)) == 10);
     for (int t = 0; t < 10; ++t) {
         REQUIRE(cache.append(s, 1, ks, ks).has_value());
@@ -101,7 +101,7 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: layer-by-layer prefill and the layer-order in
     for (int t = 0; t < 10; ++t) {
         REQUIRE(cache.append(s, 2, ks, ks).has_value());
     }
-    REQUIRE(cache.size(s) == 10);
+    REQUIRE(cache.num_tokens(s) == 10);
 }
 
 TEMPLATE_LIST_TEST_CASE("kv_cache: rejects bad input", "[conformance]",
@@ -115,33 +115,33 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: rejects bad input", "[conformance]",
     REQUIRE(cache.append(s, 0, bad, good).error() == cache_error::bad_shape);
     REQUIRE(cache.append(s, 0, good, bad).error() == cache_error::bad_shape);
 
-    seq_id bogus{.index = 999, .generation = 0};
+    seq_id bogus{.index = 999, .incarnation = 0};
     REQUIRE_FALSE(cache.contains(bogus));
     REQUIRE(cache.append(bogus, 0, good, good).error() == cache_error::invalid_sequence);
-    REQUIRE(cache.release(bogus).error() == cache_error::invalid_sequence);
+    REQUIRE(cache.destroy(bogus).error() == cache_error::invalid_sequence);
 }
 
-TEMPLATE_LIST_TEST_CASE("kv_cache: release frees memory and invalidates the handle",
+TEMPLATE_LIST_TEST_CASE("kv_cache: destroy frees memory and invalidates the handle",
                         "[conformance]", kvcache::test::all_cache_types) {
     auto cache = cache_factory<TestType>::make(kShape, 2, 32);
     const std::size_t total = cache.total_blocks();
-    REQUIRE(cache.free_blocks() == total);
+    REQUIRE(cache.available_blocks() == total);
 
     seq_id s = *cache.create();
     for (std::size_t t = 0; t < 20; ++t) {
         append_token(cache, s, 7, t);
     }
-    REQUIRE(cache.free_blocks() < total);
-    REQUIRE(cache.release(s).has_value());
-    REQUIRE(cache.free_blocks() == total);
+    REQUIRE(cache.available_blocks() < total);
+    REQUIRE(cache.destroy(s).has_value());
+    REQUIRE(cache.available_blocks() == total);
 
     // The old handle is stale even if the same storage is reused.
     REQUIRE_FALSE(cache.contains(s));
-    REQUIRE(cache.release(s).error() == cache_error::invalid_sequence);
+    REQUIRE(cache.destroy(s).error() == cache_error::invalid_sequence);
     seq_id s2 = *cache.create();
     REQUIRE(s2 != s);
     REQUIRE_FALSE(cache.contains(s));
-    REQUIRE(cache.size(s2) == 0);
+    REQUIRE(cache.num_tokens(s2) == 0);
 }
 
 TEMPLATE_LIST_TEST_CASE("kv_cache: admission accounting is consistent", "[conformance]",
@@ -151,10 +151,10 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: admission accounting is consistent", "[confor
     auto cache = cache_factory<TestType>::make(kShape, kSeqs, kTokens);
 
     // A request that can never fit is rejected by the standard admission check.
-    REQUIRE(cache.blocks_for_new(cache.total_blocks() * 1'000'000) > cache.free_blocks());
+    REQUIRE(cache.blocks_needed_for_new(cache.total_blocks() * 1'000'000) > cache.available_blocks());
 
     std::vector<seq_id> seqs;
-    while (cache.blocks_for_new(kTokens) <= cache.free_blocks()) {
+    while (cache.blocks_needed_for_new(kTokens) <= cache.available_blocks()) {
         auto s = cache.create();
         REQUIRE(s.has_value());
         for (std::size_t t = 0; t < kTokens; ++t) {
@@ -168,9 +168,9 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: admission accounting is consistent", "[confor
         check_contents(cache, seqs[i], i, kTokens);
     }
     for (auto s : seqs) {
-        REQUIRE(cache.release(s).has_value());
+        REQUIRE(cache.destroy(s).has_value());
     }
-    REQUIRE(cache.free_blocks() == cache.total_blocks());
+    REQUIRE(cache.available_blocks() == cache.total_blocks());
 }
 
 TEMPLATE_LIST_TEST_CASE("kv_cache: stats account for every stored byte", "[conformance]",
@@ -195,8 +195,8 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: stats account for every stored byte", "[confo
     REQUIRE(st.internal_fragmentation() >= 0.0);
     REQUIRE(st.internal_fragmentation() < 1.0);
 
-    REQUIRE(cache.release(a).has_value());
-    REQUIRE(cache.release(b).has_value());
+    REQUIRE(cache.destroy(a).has_value());
+    REQUIRE(cache.destroy(b).has_value());
     REQUIRE(cache.stats().used_bytes == 0);
     REQUIRE(cache.stats().allocated_bytes == 0);
     REQUIRE(cache.stats().live_sequences == 0);
@@ -219,14 +219,14 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: randomized operations match a reference model
 
     for (int step = 0; step < 4000; ++step) {
         const auto op = rng() % 10;
-        if (op < 2 && cache.blocks_for_new(kMaxTokens) <= cache.free_blocks()) {
+        if (op < 2 && cache.blocks_needed_for_new(kMaxTokens) <= cache.available_blocks()) {
             auto s = cache.create();
             REQUIRE(s.has_value());
             live.push_back({*s, next_tag++, 0});
         } else if (op < 3 && !live.empty()) {
             const std::size_t i = rng() % live.size();
             check_contents(cache, live[i].id, live[i].tag, live[i].len);
-            REQUIRE(cache.release(live[i].id).has_value());
+            REQUIRE(cache.destroy(live[i].id).has_value());
             live.erase(live.begin() + static_cast<std::ptrdiff_t>(i));
         } else if (!live.empty()) {
             auto& s = live[rng() % live.size()];
@@ -239,8 +239,8 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: randomized operations match a reference model
     }
     for (const auto& s : live) {
         check_contents(cache, s.id, s.tag, s.len);
-        REQUIRE(cache.release(s.id).has_value());
+        REQUIRE(cache.destroy(s.id).has_value());
     }
-    REQUIRE(cache.free_blocks() == cache.total_blocks());
+    REQUIRE(cache.available_blocks() == cache.total_blocks());
     REQUIRE(cache.stats().used_bytes == 0);
 }
