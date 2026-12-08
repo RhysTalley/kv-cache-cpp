@@ -16,7 +16,7 @@
 
 using namespace kvbench;
 
-TEST_CASE("workload: incarnation is deterministic and respects distributions", "[bench]") {
+TEST_CASE("workload: generation is deterministic and respects distributions", "[bench]") {
     workload_config wc;
     wc.num_requests = 500;
     wc.prompt = length_dist::parse("uniform:4:9");
