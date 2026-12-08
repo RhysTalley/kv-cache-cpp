@@ -12,13 +12,14 @@
 //  * num_tokens(s) == len[L-1]: the number of tokens fully stored in every layer.
 //  * keys(s, l) / values(s, l) return a random-access range of len[l] rows; row t is a
 //    std::span<const Elem> of kv_dim() elements laid out [kv_head][head_dim].
-//  * can_append(s, n) is true iff the sequence could hold size(s) + n tokens in every layer.
-//    blocks_needed_for_append(s, n) is the number of *additional* blocks needed for that.
-//  * blocks_needed_for_new(n) is the number of blocks a new sequence of n tokens needs. If n can never
-//    fit (e.g. n > max_seq_len for the contiguous cache) it returns total_blocks() + 1, so the
-//    usual `blocks_needed_for_new(n) <= available_blocks()` admission check rejects it.
-//  * Calling keys/values/size/can_append/blocks_needed_for_append with an invalid seq_id is a
-//    precondition violation: debug builds assert, release builds return an empty/zero result.
+//  * can_append(s, n) is true iff the sequence could hold num_tokens(s) + n tokens in every
+//    layer. blocks_needed_for_append(s, n) is the number of *additional* blocks needed for that.
+//  * blocks_needed_for_new(n) is the number of blocks a new sequence of n tokens needs. If n can
+//    never fit (e.g. n > max_seq_len for the contiguous cache) it returns total_blocks() + 1, so
+//    the usual `blocks_needed_for_new(n) <= available_blocks()` admission check rejects it.
+//  * Calling keys/values/num_tokens/can_append/blocks_needed_for_append with an invalid seq_id
+//    is a precondition violation: debug builds assert, release builds return an empty/zero
+//    result.
 
 #include <concepts>
 #include <cstddef>
