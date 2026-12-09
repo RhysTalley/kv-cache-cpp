@@ -99,9 +99,11 @@ public:
         return {};
     }
 
+    /// `k_rows` and `v_rows` each hold n * kv_dim() elements, laid out [token][kv_head][head_dim].
+    /// All-or-nothing: on any error, no rows written.
     [[nodiscard]] std::expected<void, cache_error> append(seq_id id, std::size_t layer,
-                                                          std::span<const Elem> k,
-                                                          std::span<const Elem> v) {
+                                                        std::span<const Elem> k_rows,
+                                                        std::span<const Elem> v_rows) {
         if (!contains(id)) {
             return std::unexpected(cache_error::invalid_sequence);
         }
@@ -109,19 +111,24 @@ public:
             return std::unexpected(cache_error::invalid_layer);
         }
         const std::size_t dim = cfg_.kv_dim();
-        if (k.size() != dim || v.size() != dim) {
+        if (k_rows.size() != v_rows.size() || k_rows.size() % dim != 0) {
             return std::unexpected(cache_error::bad_shape);
         }
-        std::size_t& len = token_counts_[id.index * cfg_.num_layers + layer];
-        if (layer > 0 && len >= token_counts_[id.index * cfg_.num_layers + layer - 1]) {
+        const std::size_t n = k_rows.size() / dim;  // number of tokens being appended
+
+        std::size_t& token_count = token_counts_[id.index * cfg_.num_layers + layer];
+        // enforces that layers must be added in order
+        if (layer > 0 && token_count + n > token_counts_[id.index * cfg_.num_layers + layer - 1]) {
             return std::unexpected(cache_error::layer_order);
         }
-        if (len >= max_seq_len_) {
+        if (token_count + n > max_seq_len_) {
             return std::unexpected(cache_error::sequence_full);
         }
-        std::ranges::copy(k, key_ptr(id.index, layer) + len * dim);
-        std::ranges::copy(v, value_ptr(id.index, layer) + len * dim);
-        ++len;
+
+        // Copy all n rows into the contiguous array
+        std::ranges::copy(k_rows, key_ptr(id.index, layer) + token_count * dim);
+        std::ranges::copy(v_rows, value_ptr(id.index, layer) + token_count * dim);
+        token_count += n;
         return {};
     }
 

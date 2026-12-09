@@ -29,11 +29,33 @@ std::vector<float> row(std::size_t tag, std::size_t t, std::size_t layer, int ki
     return r;
 }
 
+/// Rows for tokens t0 .. t0+n-1 of one layer, back to back ([token][kv_dim]), matching row().
+std::vector<float> rows(std::size_t tag, std::size_t t0, std::size_t n, std::size_t layer,
+                        int kind) {
+    std::vector<float> out;
+    out.reserve(n * kShape.kv_dim());
+    for (std::size_t t = t0; t < t0 + n; ++t) {
+        const auto r = row(tag, t, layer, kind);
+        out.insert(out.end(), r.begin(), r.end());
+    }
+    return out;
+}
+
 template <class Cache>
 void append_token(Cache& c, seq_id s, std::size_t tag, std::size_t t) {
     for (std::size_t l = 0; l < kShape.num_layers; ++l) {
         auto k = row(tag, t, l, 0);
         auto v = row(tag, t, l, 1);
+        REQUIRE(c.append(s, l, std::span<const float>(k), std::span<const float>(v)).has_value());
+    }
+}
+
+/// Appends tokens t0 .. t0+n-1 layer by layer, one multi-row append per layer (prefill style).
+template <class Cache>
+void append_tokens(Cache& c, seq_id s, std::size_t tag, std::size_t t0, std::size_t n) {
+    for (std::size_t l = 0; l < kShape.num_layers; ++l) {
+        auto k = rows(tag, t0, n, l, 0);
+        auto v = rows(tag, t0, n, l, 1);
         REQUIRE(c.append(s, l, std::span<const float>(k), std::span<const float>(v)).has_value());
     }
 }
@@ -110,6 +132,7 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: rejects bad input", "[conformance]",
     seq_id s = *cache.create();
     std::vector<float> good(kShape.kv_dim(), 1.0f);
     std::vector<float> bad(kShape.kv_dim() + 1, 1.0f);
+    std::vector<float> two_rows(2 * kShape.kv_dim(), 1.0f); 
 
     REQUIRE(cache.append(s, kShape.num_layers, good, good).error() == cache_error::invalid_layer);
     REQUIRE(cache.append(s, 0, bad, good).error() == cache_error::bad_shape);
@@ -119,6 +142,10 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: rejects bad input", "[conformance]",
     REQUIRE_FALSE(cache.contains(bogus));
     REQUIRE(cache.append(bogus, 0, good, good).error() == cache_error::invalid_sequence);
     REQUIRE(cache.destroy(bogus).error() == cache_error::invalid_sequence);
+
+    REQUIRE(cache.append(s, 0, good, bad).error() == cache_error::bad_shape);
+    REQUIRE(cache.append(s, 0, two_rows, good).error() == cache_error::bad_shape);
+    REQUIRE(std::ranges::size(cache.keys(s, 0)) == 0);
 }
 
 TEMPLATE_LIST_TEST_CASE("kv_cache: destroy frees memory and invalidates the handle",
@@ -243,4 +270,59 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: randomized operations match a reference model
     }
     REQUIRE(cache.available_blocks() == cache.total_blocks());
     REQUIRE(cache.stats().used_bytes == 0);
+}
+
+// ---- multi-row append --------------------------------------------------------------------------
+// append(s, layer, k, v) accepts n rows (n * kv_dim() elements) and is all-or-nothing.
+
+TEMPLATE_LIST_TEST_CASE("kv_cache: multi-row appends prefill and compose with single-row appends",
+                        "[conformance][append]", kvcache::test::all_cache_types) {
+    auto cache = cache_factory<TestType>::make(kShape, 2, 64);
+    seq_id s = *cache.create();
+
+    append_tokens(cache, s, 3, 0, 20);  // prefill: 20 tokens, one append per layer
+    check_contents(cache, s, 3, 20);
+
+    append_tokens(cache, s, 3, 20, 5);  // a second chunk continues after the first
+    check_contents(cache, s, 3, 25);
+
+    append_token(cache, s, 3, 25);  // then ordinary one-token decode
+    check_contents(cache, s, 3, 26);
+}
+
+TEMPLATE_LIST_TEST_CASE("kv_cache: an append that does not fit fails and changes nothing",
+                        "[conformance][append]", kvcache::test::all_cache_types) {
+    constexpr std::size_t kTokens = 16;
+    constexpr std::size_t kStored = 10;
+    auto cache = cache_factory<TestType>::make(kShape, 1, kTokens);
+    seq_id s = *cache.create();
+    append_tokens(cache, s, 4, 0, kStored);
+
+    std::size_t n = 1;
+    while (cache.can_append(s, n) && n < 100'000) {
+        ++n;
+    }
+    REQUIRE_FALSE(cache.can_append(s, n));
+
+    const auto k = rows(4, kStored, n, 0, 0);
+    const auto v = rows(4, kStored, n, 0, 1);
+    REQUIRE_FALSE(cache.append(s, 0, std::span<const float>(k), std::span<const float>(v))
+                      .has_value());
+    check_contents(cache, s, 4, kStored);  // nothing partially written
+
+    // Everything up to n - 1 still fits, so it must succeed.
+    if (n > 1) {
+        append_tokens(cache, s, 4, kStored, n - 1);
+        check_contents(cache, s, 4, kStored + n - 1);
+    }
+}
+
+TEMPLATE_LIST_TEST_CASE("kv_cache: appending zero rows succeeds and changes nothing",
+                        "[conformance][append]", kvcache::test::all_cache_types) {
+    auto cache = cache_factory<TestType>::make(kShape, 2, 16);
+    seq_id s = *cache.create();
+    const std::span<const float> empty;
+    REQUIRE(cache.append(s, 0, empty, empty).has_value());
+    REQUIRE(std::ranges::size(cache.keys(s, 0)) == 0);
+    REQUIRE(cache.num_tokens(s) == 0);
 }
