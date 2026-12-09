@@ -22,6 +22,15 @@ using token = std::int32_t;
 struct seq_id {
     std::uint32_t index = 0;
     std::uint32_t incarnation = 0;
+    // TODO: Consider if this representation of a seq_id makes sense
+    // Currently, contiguous treats index as meaning the actual block index 
+    // and so it needs incarnation to distinguish block reuse.
+
+    // But for paged, the ID can just be a counter as there's no explicit correspondence
+    // to the physical id, so it doesn't need incarnation
+    // If incarnation is something implementation specific, it shouldn't be in the general concept
+    // Perhaps have seq_id just hold an ID, and then Contiguous can manually handle assigning an ID
+    // that captures both the physical index and the incarnation?
 
     friend constexpr bool operator==(seq_id, seq_id) = default;
     friend constexpr auto operator<=>(seq_id, seq_id) = default;
