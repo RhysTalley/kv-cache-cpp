@@ -15,12 +15,12 @@ using token = std::int32_t;
 
 /// Handle of one sequence stored in a KV cache.
 ///
-/// `index` is cache-internal (a slot or sequence-table index); `generation` is bumped every time
-/// the index is reused, so a stale handle held after release() is detected instead of silently
+/// `index` is cache-internal (a slot or sequence-table index); `incarnation` is bumped every time
+/// the index is reused, so a stale handle held after destroy() is detected instead of silently
 /// aliasing a new sequence. Treat it as opaque outside the cache that issued it.
 struct seq_id {
     std::uint32_t index = 0;
-    std::uint32_t generation = 0;
+    std::uint32_t incarnation = 0;
 
     friend constexpr bool operator==(seq_id, seq_id) = default;
     friend constexpr auto operator<=>(seq_id, seq_id) = default;
@@ -37,7 +37,7 @@ struct request_id {
 /// Cache shape and size (Proposal-2 `cache_config`).
 ///
 /// For the paged cache, a block holds BlockSize tokens across *all* layers, K and V.
-/// For the contiguous cache, a "block" is one whole sequence slot of max_seq_len tokens.
+/// For the contiguous cache, a "block" is one whole sequence block of max_seq_len tokens.
 struct cache_config {
     std::size_t num_blocks = 0;
     std::size_t num_layers = 0;
@@ -110,7 +110,7 @@ struct memory_stats {
 template <>
 struct std::hash<kvcache::seq_id> {
     std::size_t operator()(kvcache::seq_id s) const noexcept {
-        return std::hash<std::uint64_t>{}((std::uint64_t{s.generation} << 32) | s.index);
+        return std::hash<std::uint64_t>{}((std::uint64_t{s.incarnation} << 32) | s.index);
     }
 };
 

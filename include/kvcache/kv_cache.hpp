@@ -9,16 +9,17 @@
 //    cache_error::layer_order if it would break it. This allows both token-by-token decoding
 //    (all layers for token t, then t+1) and layer-by-layer prefill (all prompt tokens for layer
 //    0, then layer 1, ...).
-//  * size(s) == len[L-1]: the number of tokens fully stored in every layer.
+//  * num_tokens(s) == len[L-1]: the number of tokens fully stored in every layer.
 //  * keys(s, l) / values(s, l) return a random-access range of len[l] rows; row t is a
 //    std::span<const Elem> of kv_dim() elements laid out [kv_head][head_dim].
-//  * can_append(s, n) is true iff the sequence could hold size(s) + n tokens in every layer.
-//    blocks_for_append(s, n) is the number of *additional* blocks needed for that.
-//  * blocks_for_new(n) is the number of blocks a new sequence of n tokens needs. If n can never
-//    fit (e.g. n > max_seq_len for the contiguous cache) it returns total_blocks() + 1, so the
-//    usual `blocks_for_new(n) <= free_blocks()` admission check rejects it.
-//  * Calling keys/values/size/can_append/blocks_for_append with an invalid seq_id is a
-//    precondition violation: debug builds assert, release builds return an empty/zero result.
+//  * can_append(s, n) is true iff the sequence could hold num_tokens(s) + n tokens in every
+//    layer. blocks_needed_for_append(s, n) is the number of *additional* blocks needed for that.
+//  * blocks_needed_for_new(n) is the number of blocks a new sequence of n tokens needs. If n can
+//    never fit (e.g. n > max_seq_len for the contiguous cache) it returns total_blocks() + 1, so
+//    the usual `blocks_needed_for_new(n) <= available_blocks()` admission check rejects it.
+//  * Calling keys/values/num_tokens/can_append/blocks_needed_for_append with an invalid seq_id
+//    is a precondition violation: debug builds assert, release builds return an empty/zero
+//    result.
 
 #include <concepts>
 #include <cstddef>
@@ -42,18 +43,18 @@ concept kv_cache = requires(C& c, const C& cc, seq_id s, std::size_t layer, std:
     typename C::element_type;
 
     { c.create() } -> std::same_as<std::expected<seq_id, cache_error>>;
-    { c.release(s) } -> std::same_as<std::expected<void, cache_error>>;
+    { c.destroy(s) } -> std::same_as<std::expected<void, cache_error>>;
     { c.append(s, layer, row, row) } -> std::same_as<std::expected<void, cache_error>>;
 
     { cc.keys(s, layer) } -> kv_row_range<typename C::element_type>;
     { cc.values(s, layer) } -> kv_row_range<typename C::element_type>;
 
-    { cc.size(s) } -> std::same_as<std::size_t>;
+    { cc.num_tokens(s) } -> std::same_as<std::size_t>;
     { cc.contains(s) } -> std::same_as<bool>;
     { cc.can_append(s, n) } -> std::same_as<bool>;
-    { cc.blocks_for_new(n) } -> std::same_as<std::size_t>;
-    { cc.blocks_for_append(s, n) } -> std::same_as<std::size_t>;
-    { cc.free_blocks() } -> std::same_as<std::size_t>;
+    { cc.blocks_needed_for_new(n) } -> std::same_as<std::size_t>;
+    { cc.blocks_needed_for_append(s, n) } -> std::same_as<std::size_t>;
+    { cc.available_blocks() } -> std::same_as<std::size_t>;
     { cc.total_blocks() } -> std::same_as<std::size_t>;
     { cc.stats() } -> std::same_as<memory_stats>;
     { cc.config() } -> std::same_as<const cache_config&>;

@@ -7,7 +7,7 @@
 //   * A request is admitted only if the cache can hold its full length (prompt + output) on top
 //     of what every running request may still grow to. This is an oracle reservation (it knows
 //     output_len in advance), so the driver never needs preemption. It is equally fair to every
-//     cache: the contiguous cache always needs 1 slot; a paged cache needs ceil(len / B) blocks.
+//     cache: the contiguous cache always needs 1 block; a paged cache needs ceil(len / B) blocks.
 //   * Each engine step: newly admitted requests run their whole prompt (prefill), every other
 //     running request decodes one token, finished requests are released.
 // When the real scheduler lands, the run loop becomes plan_step() / forward / commit_step().
@@ -135,7 +135,7 @@ run_result run_workload(Cache& cache, synthetic_model& model,
         // Admission (FCFS, head-of-line blocking).
         while (!waiting.empty() && (cfg.max_batch == 0 || running.size() < cfg.max_batch)) {
             const std::size_t idx = waiting.front();
-            const std::size_t need = cache.blocks_for_new(workload[idx].total_len());
+            const std::size_t need = cache.blocks_needed_for_new(workload[idx].total_len());
             if (need > cache.total_blocks()) {  // can never fit
                 waiting.pop_front();
                 res.requests[idx].rejected = true;
@@ -200,7 +200,7 @@ run_result run_workload(Cache& cache, synthetic_model& model,
             if (rr.pos < workload[rr.idx].total_len()) {
                 return false;
             }
-            if (auto r = cache.release(rr.seq); !r) {
+            if (auto r = cache.destroy(rr.seq); !r) {
                 fail(r.error());
             }
             reserved -= rr.reserved_blocks;

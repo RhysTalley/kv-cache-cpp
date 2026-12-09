@@ -108,5 +108,5 @@ TEST_CASE("driver: requests longer than the cache allows are rejected, not crash
     REQUIRE(res.rejected == 1);
     REQUIRE(res.requests[1].rejected);
     REQUIRE_FALSE(res.requests[0].rejected);
-    REQUIRE(cache.free_blocks() == cache.total_blocks());
+    REQUIRE(cache.available_blocks() == cache.total_blocks());
 }

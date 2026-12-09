@@ -16,14 +16,14 @@ constexpr cache_config kShape{.num_blocks = 4, .num_layers = 2, .num_kv_heads = 
 TEST_CASE("contiguous: one block per sequence, regardless of length", "[contiguous]") {
     contiguous_kv_cache<float> cache(kShape, 16);
     REQUIRE(cache.total_blocks() == 4);
-    REQUIRE(cache.blocks_for_new(1) == 1);
-    REQUIRE(cache.blocks_for_new(16) == 1);
-    REQUIRE(cache.blocks_for_new(17) > cache.total_blocks());
+    REQUIRE(cache.blocks_needed_for_new(1) == 1);
+    REQUIRE(cache.blocks_needed_for_new(16) == 1);
+    REQUIRE(cache.blocks_needed_for_new(17) > cache.total_blocks());
 
     seq_id s = *cache.create();
-    REQUIRE(cache.free_blocks() == 3);
-    REQUIRE(cache.blocks_for_append(s, 16) == 0);
-    REQUIRE(cache.blocks_for_append(s, 17) > cache.total_blocks());
+    REQUIRE(cache.available_blocks() == 3);
+    REQUIRE(cache.blocks_needed_for_append(s, 16) == 0);
+    REQUIRE(cache.blocks_needed_for_append(s, 17) > cache.total_blocks());
 }
 
 TEST_CASE("contiguous: sequence_full at max_seq_len", "[contiguous]") {
@@ -39,16 +39,16 @@ TEST_CASE("contiguous: sequence_full at max_seq_len", "[contiguous]") {
     REQUIRE(cache.append(s, 0, r, r).error() == cache_error::sequence_full);
 }
 
-TEST_CASE("contiguous: out_of_blocks when every slot is taken", "[contiguous]") {
+TEST_CASE("contiguous: out_of_blocks when every block is taken", "[contiguous]") {
     contiguous_kv_cache<float> cache(kShape, 8);
     for (int i = 0; i < 4; ++i) {
         REQUIRE(cache.create().has_value());
     }
-    REQUIRE(cache.free_blocks() == 0);
+    REQUIRE(cache.available_blocks() == 0);
     REQUIRE(cache.create().error() == cache_error::out_of_blocks);
 }
 
-TEST_CASE("contiguous: fragmentation reflects the unused tail of each slot", "[contiguous]") {
+TEST_CASE("contiguous: fragmentation reflects the unused tail of each block", "[contiguous]") {
     contiguous_kv_cache<float> cache(kShape, 100);
     seq_id s = *cache.create();
     std::vector<float> r(kShape.kv_dim(), 1.0f);
@@ -63,9 +63,9 @@ TEST_CASE("contiguous: fragmentation reflects the unused tail of each slot", "[c
     REQUIRE(st.internal_fragmentation() == 0.75);
 }
 
-TEST_CASE("contiguous: slots_for_budget", "[contiguous]") {
-    // bytes_per_token = 2 * 2 layers * 8 * 4 B = 128 B; slot of 16 tokens = 2048 B.
-    REQUIRE(contiguous_kv_cache<float>::slots_for_budget(kShape, 16, 2048) == 1);
-    REQUIRE(contiguous_kv_cache<float>::slots_for_budget(kShape, 16, 10'000) == 4);
-    REQUIRE(contiguous_kv_cache<float>::slots_for_budget(kShape, 16, 100) == 0);
+TEST_CASE("contiguous: blocks_for_budget", "[contiguous]") {
+    // bytes_per_token = 2 * 2 layers * 8 * 4 B = 128 B; block of 16 tokens = 2048 B.
+    REQUIRE(contiguous_kv_cache<float>::blocks_for_budget(kShape, 16, 2048) == 1);
+    REQUIRE(contiguous_kv_cache<float>::blocks_for_budget(kShape, 16, 10'000) == 4);
+    REQUIRE(contiguous_kv_cache<float>::blocks_for_budget(kShape, 16, 100) == 0);
 }

@@ -70,8 +70,8 @@ length goes up.
 - **Decision:**
   - For the contiguous cache, one "block" is one sequence slot of `max_seq_len` tokens.
     `num_blocks` is the number of slots, and `max_seq_len` is a second constructor argument.
-  - `blocks_for_new(n)` returns 1 if `n <= max_seq_len`. Otherwise it returns `total_blocks() + 1`,
-    so the standard `blocks_for_new(n) <= free_blocks()` admission check rejects the request
+  - `blocks_needed_for_new(n)` returns 1 if `n <= max_seq_len`. Otherwise it returns `total_blocks() + 1`,
+    so the standard `blocks_needed_for_new(n) <= free_blocks()` admission check rejects the request
     without a special case.
   - `blocks_for_append` is 0 while the slot has room, and `total_blocks() + 1` once it doesn't.
 - **Equal budgets:** comparisons should hold the **byte** budget equal.

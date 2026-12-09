@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <random>
 #include <stdexcept>
@@ -40,9 +42,11 @@ struct length_dist {
                 throw std::invalid_argument("length distribution '" + std::string(spec) +
                                             "' is missing a parameter");
             }
-            double v = 0;
-            auto [p, ec] = std::from_chars(parts[i].data(), parts[i].data() + parts[i].size(), v);
-            if (ec != std::errc{} || p != parts[i].data() + parts[i].size()) {
+            const std::string field(parts[i]);  // strtod needs a null-terminated string
+            char* end = nullptr;
+            errno = 0;
+            const double v = std::strtod(field.c_str(), &end);
+            if (end == field.c_str() || end != field.c_str() + field.size() || errno == ERANGE) {
                 throw std::invalid_argument("bad number in '" + std::string(spec) + "'");
             }
             return v;
