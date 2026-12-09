@@ -1,13 +1,13 @@
 #pragma once
-// contiguous_kv_cache<Elem>: the baseline cache (Proposal-2, "given").
+// contiguous_kv_cache<Elem>: the baseline cache
 //
-// Each sequence reserves one fixed block of max_seq_len tokens up front, the way a naive serving
+// Each sequence reserves one fixed block up front, the way a naive serving
 // engine does. The pool is allocated once at construction:
 //
 //   pool[block][layer][K|V][token][kv_head][head_dim]
 //
 // so for a given (sequence, layer) the K rows (and the V rows) are one contiguous array.
-// blocks_needed_for_new(n) == 1 for any n <= max_seq_len.
+// blocks_needed_for_new(n) == 1 for any n <= tokens_per_block.
 
 #include <algorithm>
 #include <cassert>
@@ -42,14 +42,14 @@ class contiguous_kv_cache {
 public:
     using element_type = Elem;
 
-    contiguous_kv_cache(cache_config cfg, std::size_t max_seq_len)
-        : cfg_(cfg),
-          max_seq_len_(max_seq_len),
-          block_stride_(cfg.num_layers * 2 * max_seq_len * cfg.kv_dim()),
+    explicit contiguous_kv_cache(cache_config cfg)
+        : cfg_(validated(cfg)),
+          max_seq_len_(cfg.tokens_per_block),
+          block_stride_(cfg.num_layers * 2 * cfg.tokens_per_block * cfg.kv_dim()),
           pool_(std::make_unique_for_overwrite<Elem[]>(cfg.num_blocks * block_stride_)),
           token_counts_(cfg.num_blocks * cfg.num_layers, 0),
           blocks_(cfg.num_blocks) {
-        assert(cfg.num_layers > 0 && cfg.kv_dim() > 0 && max_seq_len > 0);
+
         free_list_.reserve(cfg.num_blocks);
         // Hand out block 0 first: push in reverse so pop_back() yields ascending indices.
         for (std::size_t i = cfg.num_blocks; i-- > 0;) {
@@ -57,11 +57,10 @@ public:
         }
     }
 
-    /// Largest number of blocks of `max_seq_len` tokens that fit in `budget_bytes`.
-    [[nodiscard]] static constexpr std::size_t blocks_for_budget(const cache_config& shape,
-                                                                std::size_t max_seq_len,
+    /// Largest number of blocks of `cfg.tokens_per_block` tokens that fit in `budget_bytes`.
+    [[nodiscard]] static constexpr std::size_t blocks_for_budget(const cache_config& cfg,
                                                                 std::size_t budget_bytes) noexcept {
-        const std::size_t block_bytes = shape.bytes_per_token(sizeof(Elem)) * max_seq_len;
+        const std::size_t block_bytes = cfg.bytes_per_block(sizeof(Elem));
         return block_bytes == 0 ? 0 : budget_bytes / block_bytes;
     }
 
@@ -173,7 +172,7 @@ public:
 
     [[nodiscard]] memory_stats stats() const noexcept {
         const std::size_t row_bytes = cfg_.kv_dim() * sizeof(Elem);
-        const std::size_t block_bytes = block_stride_ * sizeof(Elem);
+        const std::size_t block_bytes = cfg_.bytes_per_block(sizeof(Elem));
 
         std::size_t used_rows = 0;  // (token, layer) pairs written, over live sequences
         for (std::size_t i = 0; i < blocks_.size(); ++i) {
@@ -226,8 +225,14 @@ private:
                                           cfg_.kv_dim());
     }
 
+    /// Runs the config's checks; used as the first member initializer
+    static const cache_config& validated(const cache_config& cfg) {
+        cfg.validate();
+        return cfg;
+    }
+
     cache_config cfg_;
-    std::size_t max_seq_len_;
+    std::size_t max_seq_len_; // == cfg_.tokens_per_block
     std::size_t block_stride_;  // elements per block
     std::unique_ptr<Elem[]> pool_;
     std::vector<std::size_t> token_counts_;  // [block][layer] -> tokens stored
