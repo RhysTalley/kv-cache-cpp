@@ -17,13 +17,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "bench/synthetic_model.hpp"
 #include "bench/workload.hpp"
 #include "kvcache/kv_cache.hpp"
+#include "kvcache/scheduler.hpp"
 
 namespace kvbench {
 
@@ -51,6 +55,7 @@ struct request_record {
     std::size_t admit_step = 0;
     std::size_t finish_step = 0;
     bool rejected = false;
+    std::size_t preemption_count = 0;
     double prefill_ms = 0;
     double checksum = 0;  ///< sum of per-token model checksums (bit-identical across caches)
 };
@@ -60,6 +65,7 @@ struct run_result {
     std::size_t prefill_tokens = 0;
     std::size_t decode_tokens = 0;
     std::size_t rejected = 0;
+    std::size_t preemptions = 0;
     std::size_t peak_running = 0;
     double compute_s = 0;  ///< time inside model forwards and cache calls (excludes stats sampling)
     double peak_fragmentation = 0;
@@ -237,6 +243,196 @@ run_result run_workload(Cache& cache, synthetic_model& model,
     }
 
     res.steps = step;
+    if (frag_samples > 0) {
+        res.mean_fragmentation = frag_sum / static_cast<double>(frag_samples);
+        res.mean_utilization = util_sum / static_cast<double>(frag_samples);
+    }
+    return res;
+}
+
+/// Replay a workload through the real `kvcache::scheduler<Cache, Policy>` using the
+/// plan_step() -> model.forward() -> commit_step() engine loop.
+template <kvcache::kv_cache Cache, kvcache::scheduling_policy Policy = kvcache::fcfs_policy>
+run_result run_scheduled_workload(Cache& cache, synthetic_model& model,
+                                  const std::vector<request_spec>& workload,
+                                  const kvcache::scheduler_config& sched_cfg,
+                                  Policy policy = {}, bool record_steps = true) {
+    using clock = std::chrono::steady_clock;
+
+    run_result res;
+    res.requests.resize(workload.size());
+    for (std::size_t i = 0; i < workload.size(); ++i) {
+        auto& r = res.requests[i];
+        r.id = workload[i].id;
+        r.prompt_len = workload[i].prompt_len;
+        r.output_len = workload[i].output_len;
+        r.arrival_step = workload[i].arrival_step;
+    }
+
+    std::vector<std::size_t> order(workload.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+    }
+    std::ranges::stable_sort(order, {}, [&](std::size_t i) { return workload[i].arrival_step; });
+
+    kvcache::scheduler<Cache, Policy> sched(cache, sched_cfg, std::move(policy));
+    std::unordered_map<kvcache::request_id, std::size_t> active_index;
+    std::vector<std::vector<float>> per_pos_checksums(workload.size());
+
+    auto fail_cache = [](kvcache::cache_error e) {
+        throw std::runtime_error("cache error during benchmark: " +
+                                 std::string(kvcache::to_string(e)));
+    };
+    auto fail_sched = [](kvcache::scheduler_error e) {
+        throw std::runtime_error("scheduler error during benchmark: " +
+                                 std::string(kvcache::to_string(e)));
+    };
+
+    std::size_t next_arrival = 0;
+    std::size_t done = 0;
+    std::size_t step = 0;
+    std::size_t frag_samples = 0;
+    double frag_sum = 0, util_sum = 0;
+
+    auto retire_finished = [&]() {
+        std::vector<kvcache::request_id> finished_ids;
+        for (const auto& [rid, idx] : active_index) {
+            const kvcache::request& req = sched.get(rid);
+            if (req.state == kvcache::request_state::finished) {
+                auto& rq = res.requests[idx];
+                rq.admit_step = req.first_admit_step.value_or(step);
+                rq.finish_step = req.finish_step.value_or(step);
+                rq.preemption_count = req.preemption_count;
+                double sum = 0.0;
+                for (float v : per_pos_checksums[idx]) {
+                    sum += static_cast<double>(v);
+                }
+                rq.checksum = sum;
+                finished_ids.push_back(rid);
+                ++done;
+            }
+        }
+        for (const kvcache::request_id rid : finished_ids) {
+            active_index.erase(rid);
+        }
+    };
+
+    while (done < workload.size()) {
+        // Submit arriving requests for the current engine step.
+        while (next_arrival < order.size() && workload[order[next_arrival]].arrival_step <= step) {
+            const std::size_t idx = order[next_arrival++];
+            const auto& spec = workload[idx];
+            std::vector<kvcache::token> prompt(spec.prompt_len, static_cast<kvcache::token>(idx));
+            auto submitted = sched.submit(prompt, {.max_new_tokens = spec.output_len});
+            if (!submitted) {
+                res.requests[idx].rejected = true;
+                ++res.rejected;
+                ++done;
+                continue;
+            }
+            active_index.emplace(*submitted, idx);
+            per_pos_checksums[idx].assign(spec.prompt_len + spec.output_len - 1, 0.0f);
+        }
+
+        if (sched.idle()) {
+            if (next_arrival < order.size()) {
+                step = workload[order[next_arrival]].arrival_step;
+                continue;
+            }
+            break;
+        }
+
+        step_record rec;
+        rec.step = step;
+        const auto t0 = clock::now();
+
+        const kvcache::step_plan plan = sched.plan_step();
+        std::vector<kvcache::step_result> results;
+        results.reserve(plan.prefill_items.size() + plan.decode_items.size());
+
+        for (const auto& item : plan.prefill_items) {
+            const std::size_t idx = active_index.at(item.req_id);
+            const auto& spec = workload[idx];
+            const auto p0 = clock::now();
+            for (std::size_t j = 0; j < item.tokens.size(); ++j) {
+                const std::size_t pos = item.start_pos + j;
+                auto c = model.forward(cache, item.seq, spec.id, pos);
+                if (!c) {
+                    fail_cache(c.error());
+                }
+                if (pos < per_pos_checksums[idx].size()) {
+                    per_pos_checksums[idx][pos] = *c;
+                }
+            }
+            res.requests[idx].prefill_ms +=
+                std::chrono::duration<double, std::milli>(clock::now() - p0).count();
+            rec.prefill_tokens += item.tokens.size();
+            results.push_back({.req_id = item.req_id,
+                               .next_token = static_cast<kvcache::token>(
+                                   item.start_pos + item.tokens.size())});
+        }
+
+        for (const auto& item : plan.decode_items) {
+            const std::size_t idx = active_index.at(item.req_id);
+            const auto& spec = workload[idx];
+            const auto d0 = clock::now();
+            auto c = model.forward(cache, item.seq, spec.id, item.pos);
+            const auto d1 = clock::now();
+            if (!c) {
+                fail_cache(c.error());
+            }
+            if (item.pos < per_pos_checksums[idx].size()) {
+                per_pos_checksums[idx][item.pos] = *c;
+            }
+            ++rec.decode_tokens;
+            res.decode_token_us.push_back(
+                std::chrono::duration<double, std::micro>(d1 - d0).count());
+            results.push_back({.req_id = item.req_id,
+                               .next_token = static_cast<kvcache::token>(item.pos + 1)});
+        }
+
+        // Sample memory at peak occupancy before commit_step() retires finished sequences.
+        const auto t_exec = clock::now();
+        rec.mem = cache.stats();
+        rec.running = sched.num_running();
+        const auto t_retire = clock::now();
+
+        if (!results.empty()) {
+            if (auto r = sched.commit_step(results); !r) {
+                fail_sched(r.error());
+            }
+        }
+        retire_finished();
+
+        const auto t1 = clock::now();
+        const double step_s = std::chrono::duration<double>((t_exec - t0) + (t1 - t_retire)).count();
+        res.compute_s += step_s;
+
+        rec.step_ms = step_s * 1e3;
+        rec.waiting = sched.num_waiting();
+        rec.finished = done;
+        res.prefill_tokens += rec.prefill_tokens;
+        res.decode_tokens += rec.decode_tokens;
+        res.peak_running = std::max(res.peak_running, rec.running);
+        res.peak_allocated_bytes = std::max(res.peak_allocated_bytes, rec.mem.allocated_bytes);
+        res.peak_used_bytes = std::max(res.peak_used_bytes, rec.mem.used_bytes);
+        res.total_bytes = rec.mem.total_bytes;
+        res.metadata_bytes = std::max(res.metadata_bytes, rec.mem.metadata_bytes);
+        if (rec.mem.live_sequences > 0) {
+            const double f = rec.mem.internal_fragmentation();
+            res.peak_fragmentation = std::max(res.peak_fragmentation, f);
+            frag_sum += f;
+            util_sum += rec.mem.utilization();
+            ++frag_samples;
+        }
+        if (record_steps) {
+            res.steps_log.push_back(rec);
+        }
+        ++step;
+    }
+
+    res.steps = step;
+    res.preemptions = sched.stats().preemptions;
     if (frag_samples > 0) {
         res.mean_fragmentation = frag_sum / static_cast<double>(frag_samples);
         res.mean_utilization = util_sum / static_cast<double>(frag_samples);

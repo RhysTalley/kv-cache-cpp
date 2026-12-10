@@ -25,6 +25,8 @@
 #include "bench/synthetic_model.hpp"
 #include "bench/workload.hpp"
 #include "kvcache/contiguous_kv_cache.hpp"
+#include "kvcache/paged_kv_cache.hpp"
+#include "kvcache/scheduler.hpp"
 
 namespace {
 
@@ -33,9 +35,9 @@ using namespace kvbench;
 constexpr const char* kUsage = R"(usage: kvbench [options]
 
 Cache:
-  --cache NAME            contiguous (paged: not yet implemented)        [contiguous]
+  --cache NAME            contiguous | paged                              [contiguous]
   --budget-mib N          K/V memory budget in MiB                        [256]
-  --max-seq-len N         contiguous block size, in tokens                 [512]
+  --max-seq-len N         max sequence length / contiguous block size     [512]
   --block-size N          paged block size, in tokens (paged only)        [16]
 
 Model shape (defaults match stories15M):
@@ -52,8 +54,13 @@ Workload:
   --workload-out PATH     save the generated workload CSV
   --generate-only         stop after writing --workload-out
 
-Driver:
+Scheduler / Driver:
+  --driver NAME           scheduler | oracle                              [scheduler]
+  --policy NAME           fcfs | sjf (scheduler only)                     [fcfs]
+  --mode NAME             continuous | static (scheduler only)            [continuous]
   --max-batch N           cap on running requests, 0 = memory-limited     [0]
+  --max-tokens-per-step N cap on tokens per step, 0 = unlimited           [0]
+  --watermark N           reserved free blocks during admission           [0]
 
 Output:
   --label TEXT            free-form tag stored in the summary row         []
@@ -117,7 +124,33 @@ double percentile(std::vector<double> v, double p) {
 double peak_rss_mib() {
     rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
+#ifdef __APPLE__
     return static_cast<double>(ru.ru_maxrss) / (1024.0 * 1024.0);  // bytes on macOS
+#else
+    return static_cast<double>(ru.ru_maxrss) / 1024.0;  // KiB on Linux
+#endif
+}
+
+template <kvcache::kv_cache Cache>
+run_result dispatch_driver(Cache& cache, synthetic_model& model,
+                           const std::vector<request_spec>& workload,
+                           const std::string& driver_name, const std::string& policy_name,
+                           const kvcache::scheduler_config& scfg, const driver_config& dc) {
+    if (driver_name == "oracle") {
+        return run_workload(cache, model, workload, dc);
+    }
+    if (driver_name != "scheduler") {
+        throw std::invalid_argument("unknown --driver '" + driver_name + "'");
+    }
+    if (policy_name == "fcfs") {
+        return run_scheduled_workload(cache, model, workload, scfg, kvcache::fcfs_policy{},
+                                      dc.record_steps);
+    }
+    if (policy_name == "sjf") {
+        return run_scheduled_workload(cache, model, workload, scfg,
+                                      kvcache::shortest_first_policy{}, dc.record_steps);
+    }
+    throw std::invalid_argument("unknown --policy '" + policy_name + "'");
 }
 
 std::ofstream open_out(const std::string& path, bool append) {
@@ -168,9 +201,33 @@ int main(int argc, char** argv) try {
         return 0;
     }
 
+    const std::string driver_name = a.str("driver", "scheduler");
+    const std::string policy_name = a.str("policy", "fcfs");
+    const std::string mode_name = a.str("mode", "continuous");
+
+    kvcache::batching_mode mode = kvcache::batching_mode::continuous;
+    if (mode_name == "continuous") {
+        mode = kvcache::batching_mode::continuous;
+    } else if (mode_name == "static") {
+        mode = kvcache::batching_mode::static_batch;
+    } else {
+        throw std::invalid_argument("unknown --mode '" + mode_name + "'");
+    }
+
     driver_config dc;
     dc.max_batch = a.num<std::size_t>("max-batch", 0);
     dc.record_steps = a.kv.contains("steps-out");
+
+    const std::size_t max_tokens_arg = a.num<std::size_t>("max-tokens-per-step", 0);
+    const std::size_t watermark = a.num<std::size_t>("watermark", 0);
+    kvcache::scheduler_config scfg{
+        .max_batch = dc.max_batch == 0 ? std::max<std::size_t>(1, workload.size()) : dc.max_batch,
+        .max_tokens_per_step = max_tokens_arg == 0 ? std::numeric_limits<std::size_t>::max()
+                                                   : max_tokens_arg,
+        .max_seq_len = max_seq_len,
+        .watermark_blocks = watermark,
+        .mode = mode,
+    };
 
     std::size_t max_len = 0;
     for (const auto& r : workload) {
@@ -183,22 +240,31 @@ int main(int argc, char** argv) try {
     std::size_t total_blocks = 0;
     std::size_t reported_block_size = 0;
     if (cache_name == "contiguous") {
-        const auto cfg = shape.cache_shape(0);
+        auto cfg = shape.cache_shape(0);
+        cfg.tokens_per_block = max_seq_len;
         const std::size_t blocks =
-            kvcache::contiguous_kv_cache<float>::blocks_for_budget(cfg, max_seq_len, budget_bytes);
+            kvcache::contiguous_kv_cache<float>::blocks_for_budget(cfg, budget_bytes);
         if (blocks == 0) {
             throw std::invalid_argument("budget too small for a single block of --max-seq-len");
         }
-        kvcache::contiguous_kv_cache<float> cache(shape.cache_shape(blocks), max_seq_len);
+        cfg.num_blocks = blocks;
+        kvcache::contiguous_kv_cache<float> cache(cfg);
         total_blocks = cache.total_blocks();
         reported_block_size = max_seq_len;
-        res = run_workload(cache, model, workload, dc);
+        res = dispatch_driver(cache, model, workload, driver_name, policy_name, scfg, dc);
     } else if (cache_name == "paged") {
-        // TODO(Part A): construct paged_kv_cache<float, B> with
-        //   num_blocks = budget_bytes / (cfg.bytes_per_token(sizeof(float)) * B)
-        // and dispatch the run-time block_size to a compile-time B (8, 16, 32, 64, 128).
-        (void)block_size;
-        throw std::invalid_argument("paged cache not implemented yet");
+        auto cfg = shape.cache_shape(0);
+        cfg.tokens_per_block = block_size;
+        const std::size_t block_bytes = cfg.bytes_per_block(sizeof(float));
+        const std::size_t blocks = block_bytes == 0 ? 0 : budget_bytes / block_bytes;
+        if (blocks == 0) {
+            throw std::invalid_argument("budget too small for a single paged block of --block-size");
+        }
+        cfg.num_blocks = blocks;
+        kvcache::paged_kv_cache<float> cache(cfg);
+        total_blocks = cache.total_blocks();
+        reported_block_size = block_size;
+        res = dispatch_driver(cache, model, workload, driver_name, policy_name, scfg, dc);
     } else {
         throw std::invalid_argument("unknown --cache '" + cache_name + "'");
     }
@@ -211,16 +277,18 @@ int main(int argc, char** argv) try {
     const double rss = peak_rss_mib();
 
     std::print(
-        "cache={} block={} blocks={} budget={:.1f}MiB requests={} rejected={}\n"
-        "  steps={} peak_running={} tokens={} (prefill {} / decode {})\n"
+        "cache={} block={} blocks={} budget={:.1f}MiB driver={} policy={} mode={}\n"
+        "  requests={} rejected={} preemptions={} steps={} peak_running={} tokens={} "
+        "(prefill {} / decode {})\n"
         "  throughput={:.0f} tok/s  decode latency p50={:.1f}us p90={:.1f}us p99={:.1f}us\n"
         "  fragmentation mean={:.1f}% peak={:.1f}%  utilization mean={:.1f}%\n"
         "  peak allocated={:.1f}MiB peak used={:.1f}MiB pool={:.1f}MiB metadata={:.1f}KiB "
         "peak RSS={:.1f}MiB\n",
-        cache_name, reported_block_size, total_blocks, budget_mib, workload.size(), res.rejected,
-        res.steps, res.peak_running, tokens, res.prefill_tokens, res.decode_tokens, tok_s, p50,
-        p90, p99, res.mean_fragmentation * 100, res.peak_fragmentation * 100,
-        res.mean_utilization * 100, static_cast<double>(res.peak_allocated_bytes) / kMiB,
+        cache_name, reported_block_size, total_blocks, budget_mib, driver_name, policy_name,
+        mode_name, workload.size(), res.rejected, res.preemptions, res.steps, res.peak_running,
+        tokens, res.prefill_tokens, res.decode_tokens, tok_s, p50, p90, p99,
+        res.mean_fragmentation * 100, res.peak_fragmentation * 100, res.mean_utilization * 100,
+        static_cast<double>(res.peak_allocated_bytes) / kMiB,
         static_cast<double>(res.peak_used_bytes) / kMiB,
         static_cast<double>(res.total_bytes) / kMiB,
         static_cast<double>(res.metadata_bytes) / 1024.0, rss);
@@ -234,11 +302,13 @@ int main(int argc, char** argv) try {
                  "kv_heads,head_dim,requests,prompt_dist,output_dist,arrival_rate,seed,max_batch,"
                  "rejected,steps,peak_running,prefill_tokens,decode_tokens,compute_s,tokens_per_s,"
                  "decode_p50_us,decode_p90_us,decode_p99_us,mean_frag,peak_frag,mean_util,"
-                 "peak_allocated_mib,peak_used_mib,pool_mib,metadata_kib,peak_rss_mib\n";
+                 "peak_allocated_mib,peak_used_mib,pool_mib,metadata_kib,peak_rss_mib,"
+                 "driver,policy,mode,preemptions\n";
         }
         std::println(f,
                      "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6f},{:.1f},"
-                     "{:.3f},{:.3f},{:.3f},{:.6f},{:.6f},{:.6f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f}",
+                     "{:.3f},{:.3f},{:.3f},{:.6f},{:.6f},{:.6f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},"
+                     "{},{},{},{}",
                      a.str("label", ""), cache_name, reported_block_size, total_blocks, budget_mib,
                      max_seq_len, shape.n_layers, shape.n_heads, shape.n_kv_heads, shape.head_dim,
                      workload.size(), a.str("prompt", "uniform:16:128"),
@@ -249,7 +319,8 @@ int main(int argc, char** argv) try {
                      static_cast<double>(res.peak_allocated_bytes) / kMiB,
                      static_cast<double>(res.peak_used_bytes) / kMiB,
                      static_cast<double>(res.total_bytes) / kMiB,
-                     static_cast<double>(res.metadata_bytes) / 1024.0, rss);
+                     static_cast<double>(res.metadata_bytes) / 1024.0, rss, driver_name,
+                     policy_name, mode_name, res.preemptions);
     }
 
     if (a.kv.contains("steps-out")) {
