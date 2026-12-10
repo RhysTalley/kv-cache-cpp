@@ -15,22 +15,9 @@ namespace kvcache {
 using token = std::int32_t;
 
 /// Handle of one sequence stored in a KV cache.
-///
-/// `index` is cache-internal (a slot or sequence-table index); `incarnation` is bumped every time
-/// the index is reused, so a stale handle held after destroy() is detected instead of silently
-/// aliasing a new sequence. Treat it as opaque outside the cache that issued it.
+/// Opaque outside the cache that issued it.
 struct seq_id {
-    std::uint32_t index = 0;
-    std::uint32_t incarnation = 0;
-    // TODO: Consider if this representation of a seq_id makes sense
-    // Currently, contiguous treats index as meaning the actual block index 
-    // and so it needs incarnation to distinguish block reuse.
-
-    // But for paged, the ID can just be a counter as there's no explicit correspondence
-    // to the physical id, so it doesn't need incarnation
-    // If incarnation is something implementation specific, it shouldn't be in the general concept
-    // Perhaps have seq_id just hold an ID, and then Contiguous can manually handle assigning an ID
-    // that captures both the physical index and the incarnation?
+    std::uint64_t value = 0;
 
     friend constexpr bool operator==(seq_id, seq_id) = default;
     friend constexpr auto operator<=>(seq_id, seq_id) = default;
@@ -141,7 +128,7 @@ struct memory_stats {
 template <>
 struct std::hash<kvcache::seq_id> {
     std::size_t operator()(kvcache::seq_id s) const noexcept {
-        return std::hash<std::uint64_t>{}((std::uint64_t{s.incarnation} << 32) | s.index);
+        return std::hash<std::uint64_t>{}(s.value);
     }
 };
 
