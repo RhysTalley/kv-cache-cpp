@@ -7,11 +7,12 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "kvcache/attention.hpp"
-#include "kvcache/contiguous_kv_cache.hpp"
+#include "tests/cache_factories.hpp"
 
 using namespace kvcache;
 using Catch::Matchers::WithinAbs;
@@ -55,8 +56,8 @@ std::vector<double> naive_attention(const std::vector<float>& q,
 
 }  // namespace
 
-TEST_CASE("attend matches a double-precision reference through the contiguous cache",
-          "[attention]") {
+TEMPLATE_LIST_TEST_CASE("attend matches a double-precision reference through every cache",
+                        "[attention]", kvcache::test::all_cache_types) {
     const auto [n_heads, n_kv_heads, head_dim] = GENERATE(table<std::size_t, std::size_t, std::size_t>({
         {1, 1, 8},
         {6, 6, 48},  // stories15M shape
@@ -65,9 +66,9 @@ TEST_CASE("attend matches a double-precision reference through the contiguous ca
     const std::size_t n_ctx = GENERATE(1u, 7u, 64u);
     const attention_shape shape{n_heads, n_kv_heads, head_dim};
 
-    cache_config cfg{.num_blocks = 1, .num_layers = 1, .num_kv_heads = n_kv_heads,
-                     .head_dim = head_dim};
-    contiguous_kv_cache<float> cache(cfg, n_ctx);
+    // Model shape only; the factory picks tokens_per_block and num_blocks for its cache.
+    const cache_config model{.num_layers = 1, .num_kv_heads = n_kv_heads, .head_dim = head_dim};
+    auto cache = kvcache::test::cache_factory<TestType>::make(model, 1, n_ctx);
     seq_id s = *cache.create();
 
     std::mt19937 rng(static_cast<unsigned>(n_ctx * 31 + n_heads));
@@ -99,8 +100,9 @@ TEST_CASE("attend matches a double-precision reference through the contiguous ca
 
 TEST_CASE("attend with one token returns that token's V", "[attention]") {
     const attention_shape shape{2, 1, 4};
-    cache_config cfg{.num_blocks = 1, .num_layers = 1, .num_kv_heads = 1, .head_dim = 4};
-    contiguous_kv_cache<float> cache(cfg, 4);
+    cache_config cfg{.tokens_per_block = 4, .num_blocks = 1, .num_layers = 1,
+                     .num_kv_heads = 1, .head_dim = 4};
+    contiguous_kv_cache<float> cache(cfg);
     seq_id s = *cache.create();
     std::vector<float> k{1, 2, 3, 4}, v{5, 6, 7, 8};
     REQUIRE(cache.append(s, 0, k, v).has_value());

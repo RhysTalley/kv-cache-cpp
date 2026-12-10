@@ -15,13 +15,9 @@ namespace kvcache {
 using token = std::int32_t;
 
 /// Handle of one sequence stored in a KV cache.
-///
-/// `index` is cache-internal (a slot or sequence-table index); `incarnation` is bumped every time
-/// the index is reused, so a stale handle held after destroy() is detected instead of silently
-/// aliasing a new sequence. Treat it as opaque outside the cache that issued it.
+/// Opaque outside the cache that issued it.
 struct seq_id {
-    std::uint32_t index = 0;
-    std::uint32_t incarnation = 0;
+    std::uint64_t value = 0;
 
     friend constexpr bool operator==(seq_id, seq_id) = default;
     friend constexpr auto operator<=>(seq_id, seq_id) = default;
@@ -132,7 +128,7 @@ struct memory_stats {
 template <>
 struct std::hash<kvcache::seq_id> {
     std::size_t operator()(kvcache::seq_id s) const noexcept {
-        return std::hash<std::uint64_t>{}((std::uint64_t{s.incarnation} << 32) | s.index);
+        return std::hash<std::uint64_t>{}(s.value);
     }
 };
 

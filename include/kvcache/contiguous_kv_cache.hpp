@@ -1,8 +1,8 @@
 #pragma once
 // contiguous_kv_cache<Elem>: the baseline cache
 //
-// Each sequence reserves one fixed block up front, the way a naive serving
-// engine does. The pool is allocated once at construction:
+// Each sequence reserves one fixed block of cfg.tokens_per_block tokens up front, 
+// the way a naive serving engine does. The pool is allocated once at construction:
 //
 //   pool[block][layer][K|V][token][kv_head][head_dim]
 //
@@ -15,27 +15,14 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <ranges>
 #include <span>
 #include <vector>
 
 #include "kvcache/kv_cache.hpp"
 #include "kvcache/types.hpp"
+#include "kvcache/detail.hpp"
 
 namespace kvcache {
-
-namespace detail {
-
-/// Random-access view over `count` rows of width `dim` starting at `base`. Row t is a span.
-template <class Elem>
-[[nodiscard]] inline auto strided_rows(const Elem* base, std::size_t count, std::size_t dim) {
-    return std::views::iota(std::size_t{0}, count) |
-           std::views::transform([base, dim](std::size_t t) {
-               return std::span<const Elem>(base + t * dim, dim);
-           });
-}
-
-}  // namespace detail
 
 template <class Elem = float>
 class contiguous_kv_cache {
@@ -83,17 +70,18 @@ public:
         std::fill_n(token_counts_.begin() + static_cast<std::ptrdiff_t>(idx * cfg_.num_layers),
                     cfg_.num_layers, std::size_t{0});
         ++live_count_;
-        return seq_id{idx, b.incarnation};
+        return encode(idx, b.incarnation);
     }
 
     std::expected<void, cache_error> destroy(seq_id id) {
         if (!contains(id)) {
             return std::unexpected(cache_error::invalid_sequence);
         }
-        block& b = blocks_[id.index];
+        const std::uint32_t idx = index_of(id);
+        block& b = blocks_[idx];
         b.live = false;
         ++b.incarnation;  // invalidates every outstanding copy of `id`
-        free_list_.push_back(id.index);
+        free_list_.push_back(idx);
         --live_count_;
         return {};
     }
@@ -106,6 +94,7 @@ public:
         if (!contains(id)) {
             return std::unexpected(cache_error::invalid_sequence);
         }
+        const std::uint32_t idx = index_of(id);
         if (layer >= cfg_.num_layers) {
             return std::unexpected(cache_error::invalid_layer);
         }
@@ -115,9 +104,9 @@ public:
         }
         const std::size_t n = k_rows.size() / dim;  // number of tokens being appended
 
-        std::size_t& token_count = token_counts_[id.index * cfg_.num_layers + layer];
+        std::size_t& token_count = token_counts_[idx * cfg_.num_layers + layer];
         // enforces that layers must be added in order
-        if (layer > 0 && token_count + n > token_counts_[id.index * cfg_.num_layers + layer - 1]) {
+        if (layer > 0 && token_count + n > token_counts_[idx * cfg_.num_layers + layer - 1]) {
             return std::unexpected(cache_error::layer_order);
         }
         if (token_count + n > max_seq_len_) {
@@ -125,18 +114,18 @@ public:
         }
 
         // Copy all n rows into the contiguous array
-        std::ranges::copy(k_rows, key_ptr(id.index, layer) + token_count * dim);
-        std::ranges::copy(v_rows, value_ptr(id.index, layer) + token_count * dim);
+        std::ranges::copy(k_rows, key_ptr(idx, layer) + token_count * dim);
+        std::ranges::copy(v_rows, value_ptr(idx, layer) + token_count * dim);
         token_count += n;
         return {};
     }
 
     [[nodiscard]] auto keys(seq_id id, std::size_t layer) const {
-        return rows(id, layer, /*kind=*/0);
+        return rows(id, layer, detail::kv_kind::key);
     }
 
     [[nodiscard]] auto values(seq_id id, std::size_t layer) const {
-        return rows(id, layer, /*kind=*/1);
+        return rows(id, layer, detail::kv_kind::value);
     }
 
     [[nodiscard]] std::size_t num_tokens(seq_id id) const noexcept {
@@ -144,12 +133,13 @@ public:
             assert(false && "num_tokens(): invalid seq_id");
             return 0;
         }
-        return token_counts_[id.index * cfg_.num_layers + cfg_.num_layers - 1];
+        return token_counts_[index_of(id) * cfg_.num_layers + cfg_.num_layers - 1];
     }
 
     [[nodiscard]] bool contains(seq_id id) const noexcept {
-        return id.index < blocks_.size() && blocks_[id.index].live &&
-               blocks_[id.index].incarnation == id.incarnation;
+        const std::uint32_t idx = index_of(id);
+        return idx < blocks_.size() && blocks_[idx].live &&
+               blocks_[idx].incarnation == incarnation_of(id);
     }
 
     [[nodiscard]] bool can_append(seq_id id, std::size_t n) const noexcept {
@@ -204,25 +194,36 @@ private:
         bool live = false;
     };
 
-    [[nodiscard]] Elem* base_ptr(std::uint32_t idx, std::size_t layer, int kind) const noexcept {
+    [[nodiscard]] Elem* base_ptr(std::uint32_t idx, std::size_t layer, detail::kv_kind kind) const noexcept {
         return pool_.get() + idx * block_stride_ +
                (layer * 2 + static_cast<std::size_t>(kind)) * max_seq_len_ * cfg_.kv_dim();
     }
     [[nodiscard]] Elem* key_ptr(std::uint32_t idx, std::size_t l) const noexcept {
-        return base_ptr(idx, l, 0);
+        return base_ptr(idx, l, detail::kv_kind::key);
     }
     [[nodiscard]] Elem* value_ptr(std::uint32_t idx, std::size_t l) const noexcept {
-        return base_ptr(idx, l, 1);
+        return base_ptr(idx, l, detail::kv_kind::value);
     }
 
-    [[nodiscard]] auto rows(seq_id id, std::size_t layer, int kind) const {
+    [[nodiscard]] auto rows(seq_id id, std::size_t layer, detail::kv_kind kind) const {
         if (!contains(id) || layer >= cfg_.num_layers) {
             assert(false && "keys()/values(): invalid seq_id or layer");
             return detail::strided_rows<Elem>(nullptr, 0, cfg_.kv_dim());
         }
-        return detail::strided_rows<Elem>(base_ptr(id.index, layer, kind),
-                                          token_counts_[id.index * cfg_.num_layers + layer],
+        const std::uint32_t idx = index_of(id);
+        return detail::strided_rows<Elem>(base_ptr(idx, layer, kind),
+                                          token_counts_[idx * cfg_.num_layers + layer],
                                           cfg_.kv_dim());
+    }
+
+    static constexpr seq_id encode(std::uint32_t index, std::uint32_t incarnation) noexcept {
+        return seq_id{.value = (std::uint64_t{incarnation} << 32) | index};
+    }
+    static constexpr std::uint32_t index_of(seq_id id) noexcept {
+        return static_cast<std::uint32_t>(id.value);          // low 32 bits
+    }
+    static constexpr std::uint32_t incarnation_of(seq_id id) noexcept {
+        return static_cast<std::uint32_t>(id.value >> 32);    // high 32 bits
     }
 
     /// Runs the config's checks; used as the first member initializer
