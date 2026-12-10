@@ -37,8 +37,8 @@ public:
     using cache_type = Cache;
     using policy_type = Policy;
 
-    explicit scheduler(Cache& cache, scheduler_config cfg, Policy policy = {})
-        : cache_(cache), cfg_(validated(cfg)), policy_(std::move(policy)) {}
+    explicit scheduler(Cache& cache(), Policy policy = {})
+        : cache_(cache), cfg_(validated(cache.config)), policy_(std::move(policy)) {}
 
     scheduler(const scheduler&) = delete;
     scheduler& operator=(const scheduler&) = delete;
