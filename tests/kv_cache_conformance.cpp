@@ -2,8 +2,9 @@
 // See include/kvcache/kv_cache.hpp for the semantics under test.
 
 #include <cstddef>
-#include <map>
+#include <cstdint>
 #include <random>
+#include <ranges>
 #include <span>
 #include <vector>
 
@@ -17,7 +18,8 @@ using kvcache::test::cache_factory;
 
 namespace {
 
-constexpr cache_config kShape{.num_blocks = 0, .num_layers = 3, .num_kv_heads = 2, .head_dim = 4};
+// Model shape only: each cache_factory fills in tokens_per_block and num_blocks.
+constexpr cache_config kShape{.num_layers = 3, .num_kv_heads = 2, .head_dim = 4};
 
 /// Deterministic, distinguishable row contents for (seq tag, token, layer, K/V).
 std::vector<float> row(std::size_t tag, std::size_t t, std::size_t layer, int kind) {
@@ -132,20 +134,20 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: rejects bad input", "[conformance]",
     seq_id s = *cache.create();
     std::vector<float> good(kShape.kv_dim(), 1.0f);
     std::vector<float> bad(kShape.kv_dim() + 1, 1.0f);
-    std::vector<float> two_rows(2 * kShape.kv_dim(), 1.0f); 
+    std::vector<float> two_rows(2 * kShape.kv_dim(), 1.0f);
 
     REQUIRE(cache.append(s, kShape.num_layers, good, good).error() == cache_error::invalid_layer);
     REQUIRE(cache.append(s, 0, bad, good).error() == cache_error::bad_shape);
     REQUIRE(cache.append(s, 0, good, bad).error() == cache_error::bad_shape);
+    // K and V must hold the same number of rows.
+    REQUIRE(cache.append(s, 0, two_rows, good).error() == cache_error::bad_shape);
+    REQUIRE(std::ranges::size(cache.keys(s, 0)) == 0);  // none of the above wrote anything
 
-    seq_id bogus{.index = 999, .incarnation = 0};
+    // seq_id is opaque; this value is never issued by any cache (all bits set).
+    const seq_id bogus{.value = ~std::uint64_t{0}};
     REQUIRE_FALSE(cache.contains(bogus));
     REQUIRE(cache.append(bogus, 0, good, good).error() == cache_error::invalid_sequence);
     REQUIRE(cache.destroy(bogus).error() == cache_error::invalid_sequence);
-
-    REQUIRE(cache.append(s, 0, good, bad).error() == cache_error::bad_shape);
-    REQUIRE(cache.append(s, 0, two_rows, good).error() == cache_error::bad_shape);
-    REQUIRE(std::ranges::size(cache.keys(s, 0)) == 0);
 }
 
 TEMPLATE_LIST_TEST_CASE("kv_cache: destroy frees memory and invalidates the handle",
@@ -178,8 +180,11 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: admission accounting is consistent", "[confor
     auto cache = cache_factory<TestType>::make(kShape, kSeqs, kTokens);
 
     // A request that can never fit is rejected by the standard admission check.
-    REQUIRE(cache.blocks_needed_for_new(cache.total_blocks() * 1'000'000) > cache.available_blocks());
+    REQUIRE(cache.blocks_needed_for_new(cache.total_blocks() * 1'000'000) >
+            cache.available_blocks());
 
+    // Each sequence is filled completely before the next is created, so caches that claim blocks
+    // lazily (on append) have claimed them by the time the loop condition is checked again.
     std::vector<seq_id> seqs;
     while (cache.blocks_needed_for_new(kTokens) <= cache.available_blocks()) {
         auto s = cache.create();
@@ -246,7 +251,9 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: randomized operations match a reference model
 
     for (int step = 0; step < 4000; ++step) {
         const auto op = rng() % 10;
-        if (op < 2 && cache.blocks_needed_for_new(kMaxTokens) <= cache.available_blocks()) {
+        // Limit by count, not by available_blocks(): a cache may claim nothing at create(), so
+        // free blocks alone would let more sequences in than the factory sized the cache for.
+        if (op < 2 && live.size() < kMaxSeqs) {
             auto s = cache.create();
             REQUIRE(s.has_value());
             live.push_back({*s, next_tag++, 0});
@@ -298,23 +305,52 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: an append that does not fit fails and changes
     seq_id s = *cache.create();
     append_tokens(cache, s, 4, 0, kStored);
 
-    std::size_t n = 1;
-    while (cache.can_append(s, n) && n < 100'000) {
+    // Smallest n the cache refuses. Start from where the limit is if the cache holds exactly
+    // kTokens; a cache that rounds up to whole blocks may have a little more room.
+    std::size_t n = kTokens - kStored + 1;
+    while (cache.can_append(s, n) && n < 4 * kTokens) {
         ++n;
     }
     REQUIRE_FALSE(cache.can_append(s, n));
+    // n - 1 rows still fit, so a cache that wrote rows until it ran out of room would write
+    // some of them. Needs n > 1, otherwise there is no room to partially fill.
+    REQUIRE(n > 1);
 
+    // Which error is reported is cache-specific (sequence_full, out_of_blocks), so only check
+    // that it fails.
     const auto k = rows(4, kStored, n, 0, 0);
     const auto v = rows(4, kStored, n, 0, 1);
     REQUIRE_FALSE(cache.append(s, 0, std::span<const float>(k), std::span<const float>(v))
                       .has_value());
     check_contents(cache, s, 4, kStored);  // nothing partially written
 
-    // Everything up to n - 1 still fits, so it must succeed.
-    if (n > 1) {
-        append_tokens(cache, s, 4, kStored, n - 1);
-        check_contents(cache, s, 4, kStored + n - 1);
-    }
+    append_tokens(cache, s, 4, kStored, n - 1);  // the room really was there
+    check_contents(cache, s, 4, kStored + n - 1);
+}
+
+TEMPLATE_LIST_TEST_CASE("kv_cache: a multi-row append cannot put a layer ahead of the one before",
+                        "[conformance][append]", kvcache::test::all_cache_types) {
+    auto cache = cache_factory<TestType>::make(kShape, 2, 64);
+    seq_id s = *cache.create();
+
+    const auto k0 = rows(5, 0, 2, 0, 0);
+    const auto v0 = rows(5, 0, 2, 0, 1);
+    REQUIRE(cache.append(s, 0, std::span<const float>(k0), std::span<const float>(v0))
+                .has_value());
+
+    // Layer 1 would hold 3 rows while layer 0 holds 2: rejected as a whole.
+    const auto k1 = rows(5, 0, 3, 1, 0);
+    const auto v1 = rows(5, 0, 3, 1, 1);
+    REQUIRE(cache.append(s, 1, std::span<const float>(k1), std::span<const float>(v1)).error() ==
+            cache_error::layer_order);
+    REQUIRE(std::ranges::size(cache.keys(s, 1)) == 0);
+
+    // Catching up exactly is fine.
+    const auto k1_ok = rows(5, 0, 2, 1, 0);
+    const auto v1_ok = rows(5, 0, 2, 1, 1);
+    REQUIRE(cache.append(s, 1, std::span<const float>(k1_ok), std::span<const float>(v1_ok))
+                .has_value());
+    REQUIRE(std::ranges::size(cache.keys(s, 1)) == 2);
 }
 
 TEMPLATE_LIST_TEST_CASE("kv_cache: appending zero rows succeeds and changes nothing",

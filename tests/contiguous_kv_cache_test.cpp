@@ -1,5 +1,6 @@
 // Tests specific to the contiguous baseline (behaviour beyond the generic kv_cache contract).
 
+#include <cstddef>
 #include <span>
 #include <vector>
 
@@ -10,11 +11,21 @@
 using namespace kvcache;
 
 namespace {
+
 constexpr cache_config kShape{.num_blocks = 4, .num_layers = 2, .num_kv_heads = 1, .head_dim = 8};
+
+/// kShape with a given block size. For the contiguous cache, tokens_per_block is each
+/// sequence's maximum length.
+constexpr cache_config with_tokens_per_block(std::size_t tokens) {
+    cache_config cfg = kShape;
+    cfg.tokens_per_block = tokens;
+    return cfg;
 }
 
+}  // namespace
+
 TEST_CASE("contiguous: one block per sequence, regardless of length", "[contiguous]") {
-    contiguous_kv_cache<float> cache(kShape, 16);
+    contiguous_kv_cache<float> cache(with_tokens_per_block(16));
     REQUIRE(cache.total_blocks() == 4);
     REQUIRE(cache.blocks_needed_for_new(1) == 1);
     REQUIRE(cache.blocks_needed_for_new(16) == 1);
@@ -27,7 +38,7 @@ TEST_CASE("contiguous: one block per sequence, regardless of length", "[contiguo
 }
 
 TEST_CASE("contiguous: sequence_full at max_seq_len", "[contiguous]") {
-    contiguous_kv_cache<float> cache(kShape, 4);
+    contiguous_kv_cache<float> cache(with_tokens_per_block(4));
     seq_id s = *cache.create();
     std::vector<float> r(kShape.kv_dim(), 0.5f);
     for (int t = 0; t < 4; ++t) {
@@ -40,7 +51,7 @@ TEST_CASE("contiguous: sequence_full at max_seq_len", "[contiguous]") {
 }
 
 TEST_CASE("contiguous: out_of_blocks when every block is taken", "[contiguous]") {
-    contiguous_kv_cache<float> cache(kShape, 8);
+    contiguous_kv_cache<float> cache(with_tokens_per_block(8));
     for (int i = 0; i < 4; ++i) {
         REQUIRE(cache.create().has_value());
     }
@@ -49,7 +60,7 @@ TEST_CASE("contiguous: out_of_blocks when every block is taken", "[contiguous]")
 }
 
 TEST_CASE("contiguous: fragmentation reflects the unused tail of each block", "[contiguous]") {
-    contiguous_kv_cache<float> cache(kShape, 100);
+    contiguous_kv_cache<float> cache(with_tokens_per_block(100));
     seq_id s = *cache.create();
     std::vector<float> r(kShape.kv_dim(), 1.0f);
     for (int t = 0; t < 25; ++t) {
@@ -65,7 +76,8 @@ TEST_CASE("contiguous: fragmentation reflects the unused tail of each block", "[
 
 TEST_CASE("contiguous: blocks_for_budget", "[contiguous]") {
     // bytes_per_token = 2 * 2 layers * 8 * 4 B = 128 B; block of 16 tokens = 2048 B.
-    REQUIRE(contiguous_kv_cache<float>::blocks_for_budget(kShape, 16, 2048) == 1);
-    REQUIRE(contiguous_kv_cache<float>::blocks_for_budget(kShape, 16, 10'000) == 4);
-    REQUIRE(contiguous_kv_cache<float>::blocks_for_budget(kShape, 16, 100) == 0);
+    constexpr cache_config cfg = with_tokens_per_block(16);
+    REQUIRE(contiguous_kv_cache<float>::blocks_for_budget(cfg, 2048) == 1);
+    REQUIRE(contiguous_kv_cache<float>::blocks_for_budget(cfg, 10'000) == 4);
+    REQUIRE(contiguous_kv_cache<float>::blocks_for_budget(cfg, 100) == 0);
 }
