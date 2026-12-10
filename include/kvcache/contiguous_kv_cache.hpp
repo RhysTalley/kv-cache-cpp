@@ -9,33 +9,15 @@
 // so for a given (sequence, layer) the K rows (and the V rows) are one contiguous array.
 // blocks_needed_for_new(n) == 1 for any n <= tokens_per_block.
 
-#include <algorithm>
 #include <cassert>
-#include <cstddef>
-#include <cstdint>
-#include <expected>
-#include <memory>
-#include <ranges>
 #include <span>
 #include <vector>
 
 #include "kvcache/kv_cache.hpp"
 #include "kvcache/types.hpp"
+#include "kvcache/detail.hpp"
 
 namespace kvcache {
-
-namespace detail {
-
-/// Random-access view over `count` rows of width `dim` starting at `base`. Row t is a span.
-template <class Elem>
-[[nodiscard]] inline auto strided_rows(const Elem* base, std::size_t count, std::size_t dim) {
-    return std::views::iota(std::size_t{0}, count) |
-           std::views::transform([base, dim](std::size_t t) {
-               return std::span<const Elem>(base + t * dim, dim);
-           });
-}
-
-}  // namespace detail
 
 template <class Elem = float>
 class contiguous_kv_cache {
@@ -132,11 +114,11 @@ public:
     }
 
     [[nodiscard]] auto keys(seq_id id, std::size_t layer) const {
-        return rows(id, layer, /*kind=*/0);
+        return rows(id, layer, detail::kv_kind::key);
     }
 
     [[nodiscard]] auto values(seq_id id, std::size_t layer) const {
-        return rows(id, layer, /*kind=*/1);
+        return rows(id, layer, detail::kv_kind::value);
     }
 
     [[nodiscard]] std::size_t num_tokens(seq_id id) const noexcept {
@@ -204,18 +186,18 @@ private:
         bool live = false;
     };
 
-    [[nodiscard]] Elem* base_ptr(std::uint32_t idx, std::size_t layer, int kind) const noexcept {
+    [[nodiscard]] Elem* base_ptr(std::uint32_t idx, std::size_t layer, detail::kv_kind kind) const noexcept {
         return pool_.get() + idx * block_stride_ +
                (layer * 2 + static_cast<std::size_t>(kind)) * max_seq_len_ * cfg_.kv_dim();
     }
     [[nodiscard]] Elem* key_ptr(std::uint32_t idx, std::size_t l) const noexcept {
-        return base_ptr(idx, l, 0);
+        return base_ptr(idx, l, detail::kv_kind::key);
     }
     [[nodiscard]] Elem* value_ptr(std::uint32_t idx, std::size_t l) const noexcept {
-        return base_ptr(idx, l, 1);
+        return base_ptr(idx, l, detail::kv_kind::value);
     }
 
-    [[nodiscard]] auto rows(seq_id id, std::size_t layer, int kind) const {
+    [[nodiscard]] auto rows(seq_id id, std::size_t layer, detail::kv_kind kind) const {
         if (!contains(id) || layer >= cfg_.num_layers) {
             assert(false && "keys()/values(): invalid seq_id or layer");
             return detail::strided_rows<Elem>(nullptr, 0, cfg_.kv_dim());
