@@ -10,6 +10,7 @@ add_executable(kvcache_tests
   kv_cache_conformance.cpp
   contiguous_kv_cache_test.cpp
   attention_test.cpp
+  scheduler_test.cpp
   workload_test.cpp)
 target_include_directories(kvcache_tests PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(kvcache_tests PRIVATE kvcache kvcache_warnings Catch2::Catch2WithMain)
