@@ -279,6 +279,42 @@ TEMPLATE_LIST_TEST_CASE("kv_cache: randomized operations match a reference model
     REQUIRE(cache.stats().used_bytes == 0);
 }
 
+// Add to the includes at the top:
+#include <concepts>
+
+// ---- construction ------------------------------------------------------------------------------
+// Every cache is built from a cache_config, and reports that config back unchanged.
+
+TEMPLATE_LIST_TEST_CASE("kv_cache: constructs from a cache_config and reports it back",
+                        "[conformance][construct]", kvcache::test::all_cache_types) {
+    STATIC_REQUIRE(kv_cache<TestType>);
+    STATIC_REQUIRE(std::constructible_from<TestType, cache_config>);
+
+    // Take a config the factory considers valid, then build a second cache straight from it.
+    const auto made = cache_factory<TestType>::make(kShape, 2, 32);
+    const cache_config cfg = made.config();
+    TestType fresh(cfg);
+
+    const cache_config& got = fresh.config();
+    REQUIRE(got.num_layers == cfg.num_layers);
+    REQUIRE(got.num_kv_heads == cfg.num_kv_heads);
+    REQUIRE(got.head_dim == cfg.head_dim);
+    REQUIRE(got.tokens_per_block == cfg.tokens_per_block);
+    REQUIRE(got.num_blocks == cfg.num_blocks);
+
+    // Same config, same capacity, and it starts empty.
+    REQUIRE(fresh.total_blocks() == made.total_blocks());
+    REQUIRE(fresh.available_blocks() == fresh.total_blocks());
+    REQUIRE(fresh.stats().used_bytes == 0);
+    REQUIRE(fresh.stats().allocated_bytes == 0);
+    REQUIRE(fresh.stats().live_sequences == 0);
+
+    // And it is actually usable, not just constructible.
+    seq_id s = *fresh.create();
+    append_token(fresh, s, 9, 0);
+    check_contents(fresh, s, 9, 1);
+}
+
 // ---- multi-row append --------------------------------------------------------------------------
 // append(s, layer, k, v) accepts n rows (n * kv_dim() elements) and is all-or-nothing.
 
