@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <string_view>
+#include <stdexcept>
 
 namespace kvcache {
 
@@ -34,12 +35,13 @@ struct request_id {
     friend constexpr auto operator<=>(request_id, request_id) = default;
 };
 
-/// Cache shape and size (Proposal-2 `cache_config`).
-///
-/// For the paged cache, a block holds BlockSize tokens across *all* layers, K and V.
-/// For the contiguous cache, a "block" is one whole sequence block of max_seq_len tokens.
+/// Cache shape and size
 struct cache_config {
+    // cache storage settings
+    std::size_t tokens_per_block = 0;
     std::size_t num_blocks = 0;
+
+    // model info
     std::size_t num_layers = 0;
     std::size_t num_kv_heads = 0;
     std::size_t head_dim = 0;
@@ -50,6 +52,26 @@ struct cache_config {
     /// Bytes to store one token's K *and* V across every layer.
     [[nodiscard]] constexpr std::size_t bytes_per_token(std::size_t elem_size) const noexcept {
         return 2 * num_layers * kv_dim() * elem_size;
+    }
+
+    [[nodiscard]] constexpr std::size_t bytes_per_block(std::size_t elem_size) const noexcept {
+        return tokens_per_block * bytes_per_token(elem_size);
+    }
+
+    /// Throws std::invalid_argument if any size is zero.
+    void validate() const {
+        if (num_blocks == 0) {
+            throw std::invalid_argument("cache_config: num_blocks must be > 0");
+        }
+        if (tokens_per_block == 0) {
+            throw std::invalid_argument("cache_config: tokens per block must be > 0");
+        }
+        if (num_layers == 0) {
+            throw std::invalid_argument("cache_config: num_layers must be > 0");
+        }
+        if (kv_dim() == 0) {
+            throw std::invalid_argument("cache_config: num_kv_heads and head_dim must be > 0");
+        }
     }
 };
 
