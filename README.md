@@ -4,24 +4,22 @@ This is a C++23 library for the memory-management core of an LLM serving engine,
 vLLM. It has two parts:
 
 - a **paged KV cache**: fixed-size blocks mapped through a per-sequence block table;
-- a **scheduler** with pluggable policies.
+- a **batching scheduler** with pluggable policies (FCFS, shortest-job-first).
 
 Both are measured against a naive **contiguous** cache, which reserves `max_seq_len` tokens per
-sequence.
+sequence up front.
 
-COMS 4995W Design Using C++ final project: Tiancheng Ge, Rhys Talley, Danielle Gillai. The
-proposals are in `proposal-docs/`.
+COMS W4995 C++ Deep Dive final project: Tiancheng Ge, Rhys Talley, Danielle Gillai.
 
-## Status
+## Components
 
-| Component | Owner | State |
-|---|---|---|
-| Shared types, `kv_cache` concept | Tiancheng / Rhys | first draft, see `docs/open-questions.md` |
-| `contiguous_kv_cache` (baseline) | Rhys | done, tested |
-| `attend()` reference kernel | Rhys | done, tested |
-| Benchmark harness (`kvbench`), workloads, plots | Rhys | done |
-| `paged_kv_cache`, `attend_paged_raw` | Danielle | not started |
-| `scheduler`, policies | TBD | not started |
+| Component | Owner |
+|---|---|
+| `contiguous_kv_cache` (baseline), `attend()` reference kernel | Rhys |
+| `paged_kv_cache` | Danielle |
+| `scheduler`, scheduling policies | Tiancheng |
+| Benchmark harness (`kvbench`), workloads, experiments | everyone |
+| Shared types, `kv_cache` concept | everyone |
 
 ## Layout
 
@@ -29,16 +27,23 @@ proposals are in `proposal-docs/`.
 include/kvcache/
   types.hpp                 seq_id, cache_config, cache_error, memory_stats
   kv_cache.hpp              the kv_cache concept (the contract every cache satisfies)
-  contiguous_kv_cache.hpp   baseline cache
-  attention.hpp             reference attention kernel
+  contiguous_kv_cache.hpp   baseline: one max_seq_len slot per sequence
+  paged_kv_cache.hpp        fixed-size blocks + per-sequence block table
+  detail.hpp                shared helpers (strided row views, K/V kind)
+  attention.hpp             reference attention kernel, works over any kv_cache
+  scheduler.hpp             plan_step / commit_step engine loop, admission and preemption
+  scheduler_types.hpp       request, step plan, scheduler config
+  scheduling_policy.hpp     scheduling_policy concept, FCFS and SJF
 bench/
-  workload.hpp              seeded synthetic workloads (length distributions, arrivals)
+  workload.hpp              seeded synthetic workloads (length distributions, Poisson arrivals)
   synthetic_model.hpp       weight-free fake transformer that drives a cache realistically
-  driver.hpp                minimal FCFS run loop + metrics (stand-in until the scheduler exists)
-  kvbench.cpp               CLI: run a workload, write summary/per-step/per-request CSVs
+  driver.hpp                runs a workload through the scheduler and records metrics
+  kvbench.cpp               CLI: run one configuration, write summary/per-step/per-request CSVs
 tests/                      Catch2 tests; kv_cache_conformance.cpp runs against every cache
-tools/                      sweep_baseline.sh, plot.py
-docs/                       open-questions.md, baseline-results.md
+tools/
+  run_experiments.sh        runs every experiment below
+  analyze.py                turns the CSVs into summary.md and plots
+  requirements.txt          Python dependencies for analyze.py
 ```
 
 ## Build and test
@@ -47,38 +52,66 @@ You need CMake ≥ 3.25 and a C++23 compiler. The current Apple clang from Xcode
 Tools works. Catch2 is downloaded automatically.
 
 ```sh
-cmake --preset debug && cmake --build --preset debug && ctest --preset debug
-cmake --preset asan  && cmake --build --preset asan  && ctest --preset asan    # ASan + UBSan
-cmake --preset release && cmake --build --preset release                        # for benchmarks
+cmake --preset debug   && cmake --build --preset debug   && ctest --preset debug
+cmake --preset asan    && cmake --build --preset asan    && ctest --preset asan   # ASan + UBSan
+cmake --preset release && cmake --build --preset release                          # for benchmarks
 ```
+
+Each preset builds into its own `build/<preset>/` directory.
 
 ## Benchmarks
 
-```sh
-./build/release/bench/kvbench --help
-./build/release/bench/kvbench --cache contiguous --budget-mib 256 --max-seq-len 512 \
-    --requests 200 --prompt uniform:16:128 --output uniform:16:256 \
-    --label mixed --out results/summary.csv --requests-out results/requests.csv
+`kvbench` runs one configuration. Run `--help` for every option.
 
-# Full baseline sweep + plots (plots need: python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt)
-PYTHON=.venv/bin/python tools/sweep_baseline.sh
+```sh
+./build/release/bench/kvbench --cache paged --block-size 16 --budget-mib 64 \
+    --requests 200 --prompt uniform:16:128 --output uniform:16:256 \
+    --policy sjf --arrival-rate 0.4 --out results/summary.csv
 ```
 
-See `docs/baseline-results.md` for the first numbers and what they mean. To profile, use
-Instruments rather than `perf`; the command is in `docs/open-questions.md` §8.
+To reproduce all results, run the full experiment set. It takes a few minutes and needs pandas and
+matplotlib for the tables and plots:
 
-## Adding the paged cache (checklist for Part A)
+```sh
+python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt
+PYTHON=.venv/bin/python tools/run_experiments.sh
+```
 
-1. Implement `paged_kv_cache<Elem, BlockSize>` in `include/kvcache/paged_kv_cache.hpp`, and add
-   `static_assert(kv_cache<paged_kv_cache<float, 16>>)`.
-2. In `tests/cache_factories.hpp`, add a `cache_factory` specialization (a commented template is
-   already there) and append the type to `all_cache_types`. The whole conformance suite then runs
-   against it.
-3. Implement `attend_paged_raw` with the exact operation order documented in `attention.hpp`, and
-   test that it matches `attend` with `==`.
-4. Wire `--cache paged --block-size B` into `bench/kvbench.cpp` (there is a TODO at the spot).
-5. Add a test that runs one workload through both caches and compares per-request checksums
-   with `==`.
+The output goes to `results/experiments/`: raw CSVs, `summary.md` and PNG plots. `results/` is
+gitignored and is created when you run the script.
 
-The contract is documented at the top of `kv_cache.hpp`. Unresolved interface questions are in
-`docs/open-questions.md`.
+| Experiment | What it compares |
+|---|---|
+| A | contiguous (512-token slots) vs paged (16-token blocks), across memory budgets and workload shapes |
+| B | paged block sizes 4–256 (fragmentation vs per-token cost) |
+| C | sequential vs static batching vs continuous FCFS vs continuous SJF, under Poisson arrivals, 5 seeds |
+
+### How to read the numbers
+
+The synthetic model has no weights. On a real GPU, decode is memory-bound and each step's cost
+is dominated by reading the weights once for the whole batch. Here, a step costs only as much
+as the K/V work in it. So:
+
+- **steps** (engine iterations) are the fair proxy for time. Use them for throughput and latency.
+- **wall-clock time** understates the value of batching. Don't use it to compare designs.
+
+Correctness is checked by checksum: every request's output must be bit-identical whichever cache
+stores it and however requests are batched.
+
+### Headline results
+
+Mixed workload, contiguous → paged:
+
+| Budget | Concurrent requests | Steps to finish | Fragmentation |
+|---|---|---|---|
+| 32 MiB | 4 → 31 | 7,091 → 2,095 | 68.6% → 4.4% |
+| 64 MiB | 9 → 58 | 3,198 → 1,056 | |
+| 128 MiB | 18 → 116 | 1,691 → 620 | |
+| 256 MiB | 37 → 200 | 890 → 395 | |
+
+The paged cache admits optimistically, so at tight budgets it pays in recomputation after
+preemption. At 32 MiB it does 37,928 prefill tokens vs 14,800.
+
+Scheduler, at an arrival rate of 0.4 requests per step: continuous batching cuts mean latency
+from 408 steps (static) to 119 (FCFS) and 102 (SJF). SJF cuts median latency by 30% and
+short-job latency by 43%, at the cost of a 20% worse p99.
