@@ -47,6 +47,7 @@ concept kv_cache = requires(C& c, const C& cc, seq_id s, std::size_t layer, std:
                             std::span<const typename C::element_type> row) {
     typename C::element_type;
 
+    requires std::constructible_from<C, cache_config>;
     { c.create() } -> std::same_as<std::expected<seq_id, cache_error>>;
     { c.destroy(s) } -> std::same_as<std::expected<void, cache_error>>;
     { c.append(s, layer, row, row) } -> std::same_as<std::expected<void, cache_error>>;
