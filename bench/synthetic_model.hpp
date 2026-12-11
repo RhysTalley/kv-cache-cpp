@@ -9,6 +9,7 @@
 // the checksum of a request must be bit-identical no matter which cache stores it or how requests
 // are batched: that is the synthetic stand-in for the "golden output" test.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -81,9 +82,9 @@ public:
                 k_[i] = detail::unit(detail::splitmix64(base + 2 * i));
                 v_[i] = detail::unit(detail::splitmix64(base + 2 * i + 1));
             }
-            if (auto r = cache.append(seq, l, std::span<const float>(k_),
+            auto r = cache.append(seq, l, std::span<const float>(k_),
                                       std::span<const float>(v_));
-                !r) {
+            if (!r) {
                 return std::unexpected(r.error());
             }
             for (std::size_t i = 0; i < q_.size(); ++i) {

@@ -278,6 +278,10 @@ run_result run_scheduled_workload(Cache& cache, synthetic_model& model,
     kvcache::scheduler<Cache, Policy> sched(cache, sched_cfg, std::move(policy));
     std::unordered_map<kvcache::request_id, std::size_t> active_index;
     std::vector<std::vector<float>> per_pos_checksums(workload.size());
+    // Admit/finish steps are stamped with the driver's clock (`step`), the same clock as
+    // arrival_step. The scheduler's own step counter does not advance over idle gaps, so its
+    // timestamps cannot be compared with arrivals.
+    std::vector<bool> admitted(workload.size(), false);
 
     auto fail_cache = [](kvcache::cache_error e) {
         throw std::runtime_error("cache error during benchmark: " +
@@ -300,8 +304,10 @@ run_result run_scheduled_workload(Cache& cache, synthetic_model& model,
             const kvcache::request& req = sched.get(rid);
             if (req.state == kvcache::request_state::finished) {
                 auto& rq = res.requests[idx];
-                rq.admit_step = req.first_admit_step.value_or(step);
-                rq.finish_step = req.finish_step.value_or(step);
+                if (!admitted[idx]) {  // rejected after being queued: never ran
+                    rq.admit_step = step;
+                }
+                rq.finish_step = step;
                 rq.preemption_count = req.preemption_count;
                 double sum = 0.0;
                 for (float v : per_pos_checksums[idx]) {
@@ -353,6 +359,10 @@ run_result run_scheduled_workload(Cache& cache, synthetic_model& model,
         for (const auto& item : plan.prefill_items) {
             const std::size_t idx = active_index.at(item.req_id);
             const auto& spec = workload[idx];
+            if (!admitted[idx]) {  // first admission (re-prefills after preemption don't count)
+                admitted[idx] = true;
+                res.requests[idx].admit_step = step;
+            }
             const auto p0 = clock::now();
             for (std::size_t j = 0; j < item.tokens.size(); ++j) {
                 const std::size_t pos = item.start_pos + j;
